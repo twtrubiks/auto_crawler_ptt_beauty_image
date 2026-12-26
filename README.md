@@ -91,6 +91,8 @@ python3 cli.py fetch --pages 2 --push-threshold 30 --skip-db
 python3 cli.py clean --days 30 --yes
 ```
 
+下載的檔名由網址的完整路徑組成（例如 `i.ibb.co/4nD8GdbC/1.jpg` 存成 `4nD8GdbC_1.jpg`），避免不同圖片同名時互相覆蓋。結束時會顯示成功／失敗張數，失敗原因（404、圖片已被移除等）會寫在 log。
+
 DB 連線字串可由 `--db-url` 或 `DATABASE_URL` 環境變數覆寫，未指定時會 fallback 到 `dbModel.DB_connect`。
 
 ### 為什麼用 Click（而不是 argparse / sys.argv）

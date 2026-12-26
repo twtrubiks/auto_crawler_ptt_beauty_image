@@ -2,11 +2,11 @@ from collections.abc import Iterator
 import sqlalchemy  # type: ignore
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-import sys
 import concurrent.futures
 import requests
 import os
 import logging
+from urllib.parse import urlsplit
 from bs4 import BeautifulSoup  # type: ignore
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -15,6 +15,8 @@ from dbModel import Images
 logging.basicConfig(level=logging.WARNING)
 
 REQUEST_TIMEOUT: int = 15
+RETRY_AFTER_MAX: int = 30
+IMAGE_EXTENSIONS: tuple[str, ...] = (".jpg", ".jpeg", ".png", ".webp")
 USER_AGENT: str = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -36,6 +38,8 @@ def _build_session() -> requests.Session:
         status_forcelist=(429, 500, 502, 503, 504),
         allowed_methods=frozenset(["GET", "HEAD", "POST"]),
         raise_on_status=False,
+        # 預設會照 Retry-After 睡最多 6 小時，看起來就像當掉
+        retry_after_max=RETRY_AFTER_MAX,
     )
     adapter = HTTPAdapter(max_retries=retry)
     session.mount("https://", adapter)
@@ -80,8 +84,7 @@ class PttSpider:
         if self._board:
             return self.check_board_over18()
         else:
-            print("請輸入看版名稱")
-            sys.exit()
+            raise CrawlerError("請輸入看板名稱")
 
     def check_board_over18(self) -> BeautifulSoup:
         self.rs.cookies.set("over18", "1", domain="www.ptt.cc")
@@ -100,17 +103,24 @@ class PttSpider:
                 f"（HTTP {exc.response.status_code} {exc.response.reason}），"
                 "請確認看板名稱是否正確"
             ) from exc
-        except requests.exceptions.ConnectionError as exc:
-            logging.error(f"Connection error on check_board_over18: {exc}")
+        except requests.exceptions.RequestException as exc:
+            logging.error(f"Request error on check_board_over18: {exc}")
             raise CrawlerError(f"連線 www.ptt.cc 失敗：{exc}") from exc
         return BeautifulSoup(res.text, "html.parser")
 
     def parser_index(self) -> Iterator[str]:
         print("parser index......")
-        max_page: int = self.get_max_page(self._soup.select(".btn.wide")[1]["href"])
+        # 分頁按鈕依序為：最舊、上頁、下頁、最新；只有一頁的看板「上頁」沒有 href
+        buttons = self._soup.select(".btn.wide")
+        if len(buttons) < 2:
+            raise CrawlerError(f"看板 {self._board} 的頁面格式無法解析，找不到分頁按鈕")
+        prev_href: str | None = buttons[1].get("href")
+        max_page: int = self.get_max_page(prev_href) if prev_href else 1
+        # 看板頁數不足時從第 1 頁開始（index0.html 會回傳最新頁，造成重複）
+        min_page: int = max(1, max_page - self.parser_page + 1)
         return (
             f"{self.ptt_head}/{self.ptt_middle}/{self._board}/index{page}.html"
-            for page in range(max_page - self.parser_page + 1, max_page + 1, 1)
+            for page in range(min_page, max_page + 1)
         )
 
     def parser_per_article_url(self) -> list["ArticleInfo"]:
@@ -126,8 +136,8 @@ class PttSpider:
                 logging.warning(
                     f"HTTP error {exc.response.status_code} - {exc.response.reason}"
                 )
-            except requests.exceptions.ConnectionError:
-                logging.error("Connection error")
+            except requests.exceptions.RequestException as exc:
+                logging.error(f"Request error: {page} - {exc}")
             else:
                 articles += self.crawler_info(res, self.push_rate)
         return articles
@@ -141,15 +151,13 @@ class PttSpider:
                     timeout=REQUEST_TIMEOUT,
                 )
                 res.raise_for_status()
-            except requests.exceptions.TooManyRedirects:
-                logging.warning(f"Too many redirects for article: {self.ptt_head}{article.url}, skipping...")
-                continue  # Skip the current iteration and move to the next article
             except requests.exceptions.HTTPError as exc:
                 logging.warning(
                     f"HTTP error {exc.response.status_code} - {exc.response.reason}"
                 )
-            except requests.exceptions.ConnectionError:
-                logging.error("Connection error")
+            except requests.exceptions.RequestException as exc:
+                # 單篇失敗（斷線、轉址過多、內容不完整…）只略過該篇，不中斷整批
+                logging.error(f"Request error: {self.ptt_head}{article.url} - {exc}")
             else:
                 article.res = res  # type: ignore
 
@@ -168,17 +176,22 @@ class PttSpider:
         if (
             ("imgur.com/a/" in link)
             or ("imgur.com/gallery/" in link)
-            or (".gif" in link)
+            or (".gif" in link.lower())
         ):
             return []
-        # 符合圖片格式的網址
-        images_format: list[str] = [".jpg", ".png", ".jpeg"]
-        for image in images_format:
-            if link.endswith(image):
-                return [link]
+        try:
+            parts = urlsplit(link)
+        except ValueError:
+            return []
+        # 用路徑判斷副檔名，才不會被大寫或 ?query 影響
+        ext: str = os.path.splitext(parts.path)[1].lower()
+        if ext in IMAGE_EXTENSIONS or link.lower().endswith(IMAGE_EXTENSIONS):
+            return [link]
         # 有些網址會沒有檔案格式， "https://imgur.com/xxx"
-        if "imgur" in link:
-            return [f"{link}.jpg"]
+        host: str = parts.hostname or ""
+        image_id: str = parts.path.strip("/")
+        if (host == "imgur.com" or host.endswith(".imgur.com")) and image_id and not ext:
+            return [f"{parts.scheme}://{host}/{image_id}.jpg"]
         return []
 
     @staticmethod
@@ -250,7 +263,7 @@ class ArticleInfo:
             if not data.img_urls:
                 continue
             name: str = ArticleInfo.remove_special_char(data.title, r'\/:*?"<>|.')
-            dir_name: str = f"{name}_{data.rate}" if data.rate else ""
+            dir_name: str = f"{name}_{data.rate}"
             relative_path: str = os.path.join(crawler_time, dir_name)
             path: str = os.path.abspath(relative_path)
             try:
@@ -303,27 +316,43 @@ class Download:
         with concurrent.futures.ProcessPoolExecutor() as executor:
             executor.map(self.download, self.info)
 
-    def download(self, image_info: tuple[str, str]) -> None:
+    @staticmethod
+    def file_name(url: str) -> str:
+        """由網址產生檔名，避免同名圖片互相覆蓋。
+
+        i.ibb.co/<hash>/1.jpg 這類圖床的最後一段常常重複，所以用整段路徑組檔名；
+        i.imgur.com/xxx.jpg 只有一段，檔名不變。只留最後 200 字元以免超過檔名長度上限。
+        """
+        parts = urlsplit(url)
+        name: str = parts.path
+        if not name.lower().endswith(IMAGE_EXTENSIONS):
+            name = f"{name}?{parts.query}"  # 副檔名在 query 裡，例如 /?url=a.jpg
+        return name.strip("/").replace("/", "_")[-200:]
+
+    def download(self, image_info: tuple[str, str]) -> bool:
+        """下載單張圖片，回傳是否成功。"""
         url: str
         path: str
         url, path = image_info
+        logging.debug(f"download image {url} ......")
         try:
-            res_img: requests.Response = self.rs.get(
-                url, stream=True, timeout=REQUEST_TIMEOUT
-            )
-            logging.debug(f"download image {url} ......")
+            res_img: requests.Response = self.rs.get(url, timeout=REQUEST_TIMEOUT)
             res_img.raise_for_status()
-        except requests.exceptions.HTTPError as exc:
-            logging.warning(
-                f"HTTP error {exc.response.status_code} - {exc.response.reason}"
-            )
-            logging.warning(url)
-        except requests.exceptions.ConnectionError:
-            logging.error("Connection error")
-        else:
-            file_path: str = os.path.join(path, url.split("/")[-1])
-            try:
-                with open(file_path, "wb") as out_file:
-                    out_file.write(res_img.content)
-            except Exception as e:
-                logging.warning(e)
+        except requests.exceptions.RequestException as exc:
+            logging.warning(f"下載失敗 {url} - {exc}")
+            return False
+        # imgur 圖片被刪除時會轉址到 removed.png（HTTP 200）；有些圖床則是回傳網頁
+        if res_img.url.endswith("imgur.com/removed.png"):
+            logging.warning(f"圖片已被 imgur 移除 {url}")
+            return False
+        content_type: str = res_img.headers.get("Content-Type", "")
+        if content_type.lower().startswith("text/"):
+            logging.warning(f"回應不是圖片（{content_type}） {url}")
+            return False
+        try:
+            with open(os.path.join(path, self.file_name(url)), "wb") as out_file:
+                out_file.write(res_img.content)
+        except OSError as exc:
+            logging.warning(f"寫檔失敗 {url} - {exc}")
+            return False
+        return True

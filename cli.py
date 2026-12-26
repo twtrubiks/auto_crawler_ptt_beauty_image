@@ -1,6 +1,6 @@
 """Click CLI for auto_crawler_ptt_beauty_image.
 
-提供 crawl / download / clean 三個子指令，完全重用 crawler.py / dbModel.py
+提供 crawl / download / fetch / clean 四個子指令，完全重用 crawler.py / dbModel.py
 中既有的實作。app.py 保留原狀，舊 cron 排程不受影響。
 """
 import concurrent.futures
@@ -26,6 +26,33 @@ Download.rs = _build_session()
 def _make_sessionmaker(db_url: str) -> sessionmaker:
     engine: sqlalchemy.Engine = create_engine(db_url)
     return sessionmaker(engine)
+
+
+def _run_downloads(items: list[tuple[str, str]], workers: int, delay: float) -> None:
+    """平行下載並顯示進度條，結束後回報成功／失敗張數。"""
+    downloader = Download(items)
+
+    def _download_with_delay(item: tuple[str, str]) -> bool:
+        if delay > 0:
+            time.sleep(delay)
+        return downloader.download(item)
+
+    failed = 0
+    with click.progressbar(length=len(items), label="download") as bar:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(_download_with_delay, item) for item in items]
+            for future in concurrent.futures.as_completed(futures):
+                if not future.result():
+                    failed += 1
+                bar.update(1)
+
+    if failed:
+        click.secho(
+            f"  -> 下載結束：成功 {len(items) - failed} 張，失敗 {failed} 張（原因見上方 log）",
+            fg="yellow",
+        )
+    else:
+        click.secho(f"  -> 下載完成，共 {len(items)} 張", fg="green")
 
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
@@ -75,7 +102,7 @@ def cli(ctx: click.Context, db_url: str | None, verbose: int) -> None:
 )
 @click.option(
     "--timeout",
-    type=int,
+    type=click.IntRange(min=1),
     default=15,
     show_default=True,
     help="HTTP 請求 timeout（秒）。",
@@ -135,20 +162,20 @@ def crawl(
 )
 @click.option(
     "--limit",
-    type=int,
+    type=click.IntRange(min=1),
     default=None,
     help="只下載 DB 中最新的 N 張，預設全部。",
 )
 @click.option(
     "--workers",
-    type=int,
+    type=click.IntRange(min=1),
     default=2,
     show_default=True,
     help="平行下載的 thread 數。imgur 容易 429，建議 1~2。",
 )
 @click.option(
     "--delay",
-    type=float,
+    type=click.FloatRange(min=0),
     default=0.3,
     show_default=True,
     help="每張下載前的等待秒數（每個 thread 各自等），降低 429 機率。",
@@ -169,7 +196,7 @@ def download(
     SessionLocal = _make_sessionmaker(ctx.obj["db_url"])
     with SessionLocal() as session:
         stmt = select(Images.Url).order_by(Images.CreateDate.desc())
-        if limit:
+        if limit is not None:
             stmt = stmt.limit(limit)
         urls: list[str] = [row[0] for row in session.execute(stmt).all() if row[0]]
 
@@ -180,23 +207,7 @@ def download(
     os.makedirs(output, exist_ok=True)
     click.secho(f"下載 {len(urls)} 張圖片到 {output}", fg="cyan")
 
-    downloader = Download([(url, output) for url in urls])
-
-    def _download_with_delay(item: tuple[str, str]) -> None:
-        if delay > 0:
-            time.sleep(delay)
-        downloader.download(item)
-
-    with click.progressbar(length=len(urls), label="download") as bar:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [
-                executor.submit(_download_with_delay, item)
-                for item in downloader.info
-            ]
-            for _ in concurrent.futures.as_completed(futures):
-                bar.update(1)
-
-    click.secho("  -> 下載完成", fg="green")
+    _run_downloads([(url, output) for url in urls], workers, delay)
 
 
 @cli.command()
@@ -219,7 +230,7 @@ def download(
 )
 @click.option(
     "--timeout",
-    type=int,
+    type=click.IntRange(min=1),
     default=15,
     show_default=True,
     help="HTTP 請求 timeout（秒）。",
@@ -239,14 +250,14 @@ def download(
 )
 @click.option(
     "--workers",
-    type=int,
+    type=click.IntRange(min=1),
     default=2,
     show_default=True,
     help="平行下載的 thread 數。imgur 容易 429，建議 1~2。",
 )
 @click.option(
     "--delay",
-    type=float,
+    type=click.FloatRange(min=0),
     default=0.3,
     show_default=True,
     help="每張下載前的等待秒數（每個 thread 各自等），降低 429 機率。",
@@ -304,26 +315,13 @@ def fetch(
         return
 
     click.secho(f"下載 {len(data)} 張圖片到 {output}", fg="cyan")
-    downloader = Download(data)
-
-    def _download_with_delay(item: tuple[str, str]) -> None:
-        if delay > 0:
-            time.sleep(delay)
-        downloader.download(item)
-
-    with click.progressbar(length=len(data), label="download") as bar:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [executor.submit(_download_with_delay, item) for item in data]
-            for _ in concurrent.futures.as_completed(futures):
-                bar.update(1)
-
-    click.secho("  -> 下載完成", fg="green")
+    _run_downloads(data, workers, delay)
 
 
 @cli.command()
 @click.option(
     "--days",
-    type=int,
+    type=click.IntRange(0, 36500),
     default=30,
     show_default=True,
     help="保留最近 N 天內的資料，更舊的清掉。",
