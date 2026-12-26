@@ -1,9 +1,9 @@
 # auto_crawler_ptt_beauty_image
 
 [![Python](https://img.shields.io/badge/Python-3.13+-blue.svg)](https://www.python.org/)
-[![SQLAlchemy](https://img.shields.io/badge/SQLAlchemy-2.0-red.svg)](https://www.sqlalchemy.org/)
+[![SQLAlchemy](https://img.shields.io/badge/SQLAlchemy-2.1-red.svg)](https://www.sqlalchemy.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-blue.svg)](https://www.postgresql.org/)
-[![Click](https://img.shields.io/badge/Click-8.4-orange.svg)](https://click.palletsprojects.com/)
+[![Click](https://img.shields.io/badge/Click-8.5-orange.svg)](https://click.palletsprojects.com/)
 [![BeautifulSoup](https://img.shields.io/badge/BeautifulSoup-4.15-green.svg)](https://www.crummy.com/software/BeautifulSoup/)
 
 Auto Crawler Ptt Beauty Image with Linux Crontab
@@ -117,7 +117,7 @@ Click 把每個 CLI 都會重複寫的雜事抽成 decorator，本專案實際�
 
 ### 下載速率與 imgur 429
 
-PTT Beauty 板的圖片絕大多數放在 imgur，imgur 對單一 IP 的 hotlink 限流非常嚴格，過於頻繁的請求會收到 `HTTP 429 Too Many Requests`，甚至被 IP 軟封鎖數十分鐘到數小時。
+PTT Beauty 板的圖片分散在多個圖床（2026 年 12 月抽樣最近 6 頁、約 1,470 張圖：urusai.cc 約 43%、pbs.twimg.com 約 16%、imgur 約 15%）。其中 imgur 對單一 IP 的 hotlink 限流非常嚴格，過於頻繁的請求會收到 `HTTP 429 Too Many Requests`，甚至被 IP 軟封鎖數十分鐘到數小時。
 
 `download` / `fetch` 提供兩個降速參數：
 
@@ -134,6 +134,8 @@ PTT Beauty 板的圖片絕大多數放在 imgur，imgur 對單一 IP 的 hotlink
 4. **長期解**：申請 [imgur API](https://api.imgur.com/oauth2/addclient) 拿 Client-ID，每日配額 12,500，遠寬於 hotlink
 
 > CLI 已強制 `Download` 套用帶 `User-Agent` 與 `Retry(429, backoff=1.5)` 的 session，但 IP-level 限流仍然只能靠降速或換 IP 解決。
+>
+> 伺服器回傳 `Retry-After` 時會照指定秒數等待，但每次最多等 30 秒（`crawler.py` 的 `RETRY_AFTER_MAX`），重試 5 次仍失敗就略過該張。
 
 ### 進階 cron 範例
 

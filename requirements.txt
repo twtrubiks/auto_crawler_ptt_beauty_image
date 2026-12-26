@@ -1,6 +1,6 @@
 requests==2.34.2
 beautifulsoup4==4.15.0
-psycopg[binary]==3.3.4
-SQLAlchemy==2.0.51
-urllib3==2.7.0
-click==8.4.2
+psycopg[binary]==3.3.11
+SQLAlchemy==2.1.10
+urllib3==2.8.1
+click==8.5.1
